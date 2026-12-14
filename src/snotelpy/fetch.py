@@ -168,7 +168,6 @@ def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "19
         elements=[]
 
 
-
     url = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/data"# base URL
 
 
@@ -279,7 +278,6 @@ def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "19
         ds.coords['elevation'].attrs['units'] = 'feet'
         ds.coords['latitude'].attrs['units'] = 'latitude'
         ds.coords['longitude'].attrs['units'] = 'longitude'
-    
 
     for var_name in ds.data_vars: #stores metadate from ELEMENTS.yaml
         if var_name in var_metadata:
@@ -317,7 +315,7 @@ def station_info(station_triplet="",):
     
     return request.json()
 
-def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, county_name ="", station_name = "",returnStationElements = "false",returnType = 'pd'):
+def get_stations(station_triplets =["::SNTL"], elements = None, huc = None, county_name ="", station_name = "",returnStationElements = "false",returnType = 'pd'):
     """
     Retrieve SNOTEL station metadata from the USDA AWDB REST API.
 
@@ -331,7 +329,7 @@ def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, cou
     elements : list, optional
         Filter stations by element code, by default '' (no filter), comma seperated list, can include wildcard *. 
         Examples: ['PREC', 'WTEQ']
-    hucs : list of str, optional
+    huc : list of str, optional
         Filter stations by HUC watershed code, by default [] (no filter).
     county_name : str, optional
         Filter stations by county name, by default '' (no filter).
@@ -361,8 +359,8 @@ def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, cou
         station_triplets=["::SNTL"]
     if elements is None:
         elements=[]
-    if hucs is None:
-        hucs = []
+    if huc is None:
+        huc = []
   
     
     URL = 'https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/stations'
@@ -371,7 +369,7 @@ def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, cou
     params = {
     "stationTriplets": f"{station_string.strip().upper()}",
     "elements": f"{station_elements.strip().upper()}",
-    "hucs": hucs,
+    "hucs": huc,
     "countyNames": f"{county_name.strip().upper()}",
     "stationNames": f"{station_name.strip().upper()}",
     "returnStationElements": f"{returnStationElements}",
@@ -448,7 +446,7 @@ def save_data(data, filename="snotel_data"):
             f"got {type(data).__name__}"
         )
    
-def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1991-01-01", end_date = "2100-01-01", include_coords = False):
+def fetch_snotel(stations=None, elements=None, huc = None, duration="DAILY", start_date = "1991-01-01", end_date = "2100-01-01", include_coords = False):
     '''
     Fetch data from the USDA AWDB REST API for one or more SNOTEL stations.
     Automatically detects large requests exceeding the API's 500,000 data point 
@@ -465,6 +463,8 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
         Any part of the element string can contain the '*' wildcard character.
         HeightDepth and ordinal are optional, defaulting to null and 1 respectively.
         Examples: ['PREC', 'WTEQ'], 'SMS:*', 'PREC::2'
+    huc : list of str, optional
+            Filter stations by HUC watershed code, by default [] (no filter). 
     duration : str, optional
         The time duration of the data to retrieve, by default 'DAILY'.
         Options:
@@ -502,6 +502,19 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
         stations=[]
     if elements is None:
         elements=[]
+    if huc is None:
+        huc = []
+
+    if huc is not None:
+        df = get_stations(huc=huc)
+        sites = df['stationTriplet'].tolist()
+    stations = sites
+
+   
+
+
+
+        
 
     n_chunks, estimated_chunks = _chunkgen(duration=duration, stations=stations, elements=elements,
                                            start_date=start_date,
@@ -539,15 +552,6 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
                             end_date=end_date, include_coords=include_coords))
 
 
-if __name__ == "__main__": #main header gaurder  
-    
-    fetch_snotel(
-    stations=["301:CA:SNTL"],
-    elements=["WTEQ", "PREC", "SNWD", "TAVG", "TMIN", "TMAX"],
-    duration="HOURLY",
-    start_date="1980-01-01",
-    end_date="2025-01-01",
-)
    
     
   
