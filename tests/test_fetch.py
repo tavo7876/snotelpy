@@ -1,8 +1,15 @@
+import pandas as pd
 import pytest
 import xarray as xr
 from unittest.mock import MagicMock, patch
 
-from snotelpy.fetch import _fetch_data, fetch_snotel, _check_response, station_info, get_stations
+from snotelpy.fetch import (
+    _check_response,
+    _fetch_data,
+    fetch_snotel,
+    get_stations,
+    station_info,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -28,6 +35,7 @@ STATION_JSON = [
         "elevation": 10000,
     }
 ]
+
 
 # ============================================================
 # Dataset structure  (no network — uses sample_dataset fixture)
@@ -118,7 +126,8 @@ def test_empty_response_raises_value_error(monkeypatch):
             start_date="2026-03-25",
             end_date="2026-05-02",
         )
-        
+
+
 def test_check_response_passes_on_200():
     _check_response(_fake_response(200))  # should not raise
 
@@ -143,6 +152,29 @@ def test_get_stations_checks_status_before_parsing_json(mock_get):
     with pytest.raises(ValueError, match="status code 500"):
         get_stations(station_triplets=["663:CO:SNTL"])
     resp.json.assert_not_called()
+
+
+# ============================================================
+# get_stations — hucs parameter
+# ============================================================
+
+@patch("snotelpy.fetch.requests.get")
+def test_get_stations_omits_hucs_when_not_given(mock_get):
+    # Regression: the default huc was stringified to "[]" / "None" and the API
+    # rejected it ("hucs parameter contains invalid characters").
+    mock_get.return_value = _fake_response(200, STATION_JSON)
+    get_stations(station_triplets=["602:CO:SNTL"])
+    params = mock_get.call_args.kwargs["params"]
+    assert "hucs" not in params
+
+
+@patch("snotelpy.fetch.requests.get")
+def test_get_stations_sends_huc_as_string(mock_get):
+    mock_get.return_value = _fake_response(200, STATION_JSON)
+    get_stations(huc=101900)
+    params = mock_get.call_args.kwargs["params"]
+    assert params["hucs"] == "101900"
+
 
 # ============================================================
 # Input tolerance
@@ -190,6 +222,57 @@ def test_fetch_snotel_small_request_returns_dataset(monkeypatch, mock_api_respon
 
 
 # ============================================================
+# fetch_snotel — huc routing and input validation
+# ============================================================
+
+@patch("snotelpy.fetch._fetch_data")
+@patch("snotelpy.fetch._chunkgen", return_value=(1, 10))
+@patch("snotelpy.fetch.get_stations")
+def test_fetch_snotel_stations_only_does_not_resolve_huc(
+    mock_get_stations, mock_chunkgen, mock_fetch_data
+):
+    # Regression: `huc = []` made `if huc is not None` always True, so every
+    # call replaced the user's stations with all SNOTEL stations.
+    fetch_snotel(
+        stations=["602:CO:SNTL"],
+        elements=["WTEQ"],
+        start_date="2026-03-25",
+        end_date="2026-05-02",
+    )
+    mock_get_stations.assert_not_called()
+    assert mock_fetch_data.call_args.kwargs["stations"] == ["602:CO:SNTL"]
+
+
+@patch("snotelpy.fetch._fetch_data")
+@patch("snotelpy.fetch._chunkgen", return_value=(1, 10))
+@patch("snotelpy.fetch.get_stations")
+def test_fetch_snotel_huc_passes_resolved_triplets(
+    mock_get_stations, mock_chunkgen, mock_fetch_data
+):
+    mock_get_stations.return_value = pd.DataFrame(
+        {"stationTriplet": ["1:CO:SNTL", "2:CO:SNTL"]}
+    )
+    fetch_snotel(
+        huc="101900",
+        elements=["WTEQ"],
+        start_date="2026-03-25",
+        end_date="2026-05-02",
+    )
+    assert str(mock_get_stations.call_args.kwargs["huc"]) == "101900"
+    assert mock_fetch_data.call_args.kwargs["stations"] == ["1:CO:SNTL", "2:CO:SNTL"]
+
+
+def test_fetch_snotel_empty_elements_raises():
+    with pytest.raises(ValueError, match="elements"):
+        fetch_snotel(stations=["602:CO:SNTL"], elements=[])
+
+
+def test_fetch_snotel_no_stations_or_huc_raises():
+    with pytest.raises(ValueError, match="stations or huc"):
+        fetch_snotel(elements=["WTEQ"])
+
+
+# ============================================================
 # Integration  (hits the real AWDB API — requires network)
 # ============================================================
 
@@ -217,15 +300,32 @@ def test_integration_fetch_has_correct_variable():
     assert "PREC" in ds.data_vars
 
 
-
-
 @pytest.mark.integration
 def test_integration_fetch_HUC_correctly():
     ds = fetch_snotel(
-        huc = "101900",
+        huc="101900",
         elements=["PREC", "WTEQ"],
         duration="DAILY",
         start_date="2026-03-25",
         end_date="2026-05-02",
     )
     assert isinstance(ds, xr.Dataset)
+    assert ds.sizes["station"] > 0
+    assert "PREC" in ds.data_vars
+    assert "WTEQ" in ds.data_vars
+    assert all(t.endswith(":SNTL") for t in ds.station.values)
+
+
+@pytest.mark.integration
+def test_integration_fetch_HUC_with_coords():
+    ds = fetch_snotel(
+        huc="101900",
+        elements=["WTEQ"],
+        duration="DAILY",
+        start_date="2026-03-25",
+        end_date="2026-05-02",
+        include_coords=True,
+    )
+    for coord in ("latitude", "longitude", "elevation"):
+        assert coord in ds.coords
+        assert ds[coord].sizes["station"] == ds.sizes["station"]
