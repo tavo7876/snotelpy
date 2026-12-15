@@ -39,6 +39,10 @@ private_tests/
 **/*.quarto_ipynb
 
 
+#github
+.gitconfig
+
+
 
 
 
