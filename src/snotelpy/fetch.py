@@ -14,7 +14,13 @@ import geopandas as gpd
 from shapely.geometry import Point
 from . import config
 
-
+def _check_response(response):
+    """Raise a clear error if an AWDB API request failed."""
+    if response.status_code != 200:
+        raise ValueError(
+            f"AWDB API request failed with status code {response.status_code}: "
+            f"{response.text or '(empty response body)'}"
+        )
 
 def _parse_dates(values, duration):
     
@@ -168,7 +174,6 @@ def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "19
         elements=[]
 
 
-
     url = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/data"# base URL
 
 
@@ -186,16 +191,14 @@ def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "19
     response = requests.get(url, params= params) #requests api from base url with the params restful api
     
     #throw error if didnt retrive propraly 
-    if response.status_code !=200:
-        raise ValueError(f"API request failed with status code {response.status_code}: {response.text}")
-        return
+    _check_response(response)
+
     
     
     # returns a list 
     data = response.json()
     if len(data) == 0:
         raise ValueError(f"API request was Successfull but contained no data: {data}")
-        return
     
     
     #build a stationlist
@@ -269,7 +272,7 @@ def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "19
     #adding lat/lon, and elevation into the xarray, 
     if include_coords:
         df = get_stations(stations,elements=elements,returnType='pd')
-        df_aligned = df.set_index('stationTriplet').loc[stations]
+        df_aligned = df.set_index('stationTriplet').loc[station_list]
         
         ds = ds.assign_coords(
         latitude=("station",df_aligned['latitude'] ),
@@ -279,7 +282,6 @@ def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "19
         ds.coords['elevation'].attrs['units'] = 'feet'
         ds.coords['latitude'].attrs['units'] = 'latitude'
         ds.coords['longitude'].attrs['units'] = 'longitude'
-    
 
     for var_name in ds.data_vars: #stores metadate from ELEMENTS.yaml
         if var_name in var_metadata:
@@ -315,9 +317,10 @@ def station_info(station_triplet="",):
     }
     request = requests.get(URL,params=params )
     
+    _check_response(request)
     return request.json()
 
-def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, county_name ="", station_name = "",returnStationElements = "false",returnType = 'pd'):
+def get_stations(station_triplets = None, elements = None, huc = None, county_name ="", station_name = "",returnStationElements = "false",returnType = 'pd'):
     """
     Retrieve SNOTEL station metadata from the USDA AWDB REST API.
 
@@ -331,8 +334,8 @@ def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, cou
     elements : list, optional
         Filter stations by element code, by default '' (no filter), comma seperated list, can include wildcard *. 
         Examples: ['PREC', 'WTEQ']
-    hucs : list of str, optional
-        Filter stations by HUC watershed code, by default [] (no filter).
+    huc : str, optional
+        Filter stations by HUC watershed code. (no filter).
     county_name : str, optional
         Filter stations by county name, by default '' (no filter).
         Example: 'Boulder'
@@ -361,36 +364,34 @@ def get_stations(station_triplets =["::SNTL"], elements = None, hucs = None, cou
         station_triplets=["::SNTL"]
     if elements is None:
         elements=[]
-    if hucs is None:
-        hucs = []
-  
+        
+    
     
     URL = 'https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/stations'
+    
+    
     station_string = ",".join(station_triplets)
     station_elements=",".join(elements)
     params = {
     "stationTriplets": f"{station_string.strip().upper()}",
     "elements": f"{station_elements.strip().upper()}",
-    "hucs": hucs,
     "countyNames": f"{county_name.strip().upper()}",
     "stationNames": f"{station_name.strip().upper()}",
     "returnStationElements": f"{returnStationElements}",
     }
+    if huc is not None:
+            params["hucs"] = str(huc)
+        
+    
+    
+    
     
     request = requests.get(URL,params=params )
+    _check_response(request)
     
     data = request.json() 
-    
-    
-    #throw error if didnt retrive propraly 
-    if request.status_code !=200:
-        raise ValueError(f"API request failed with status code {request.status_code}: {request.text}")
-        return
-    # returns a list 
-    data = request.json()
     if len(data) == 0:
-        raise ValueError(f"API request was Successfull but contained no data: {data}")
-        return
+        raise ValueError(f"API request was successful but contained no data: {data}")
     
     df = pd.DataFrame(data)
     
@@ -448,7 +449,7 @@ def save_data(data, filename="snotel_data"):
             f"got {type(data).__name__}"
         )
    
-def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1991-01-01", end_date = "2100-01-01", include_coords = False):
+def fetch_snotel(stations=None, elements=None, huc = None, duration="DAILY", start_date = "1991-01-01", end_date = "2100-01-01", include_coords = False):
     '''
     Fetch data from the USDA AWDB REST API for one or more SNOTEL stations.
     Automatically detects large requests exceeding the API's 500,000 data point 
@@ -465,6 +466,9 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
         Any part of the element string can contain the '*' wildcard character.
         HeightDepth and ordinal are optional, defaulting to null and 1 respectively.
         Examples: ['PREC', 'WTEQ'], 'SMS:*', 'PREC::2'
+    huc : str, optional
+            Filter stations by HUC watershed code. Will take any standard watershed HUC code \
+            that has SNOTEL sites.
     duration : str, optional
         The time duration of the data to retrieve, by default 'DAILY'.
         Options:
@@ -502,6 +506,20 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
         stations=[]
     if elements is None:
         elements=[]
+    if huc is not None:
+        huc = str(huc)
+        df = get_stations(huc=huc)
+        stations = df['stationTriplet'].tolist()
+   
+
+    if not elements:
+        raise ValueError("elements must be a non-empty list, e.g. ['WTEQ', 'PREC']")
+    if not stations:
+        raise ValueError("Provide either stations or huc.")
+
+
+
+        
 
     n_chunks, estimated_chunks = _chunkgen(duration=duration, stations=stations, elements=elements,
                                            start_date=start_date,
@@ -520,12 +538,12 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
                 # print(f"Submitting chunk {i+1} of {n_chunks}: {chunk_start} --> {chunk_end}")
                 future = executor.submit(  # submit fetch data for each chunk to run in parallel
                     _fetch_data,
-                    stations,
-                    elements,
-                    duration,
-                    chunk_start,
-                    chunk_end,
-                    include_coords,
+                    stations=stations,
+                    elements=elements,
+                    duration=duration,
+                    start_date=chunk_start,
+                    end_date=chunk_end,
+                    include_coords=include_coords,
                 )
                 future_to_index[future] = i
             for future in as_completed(future_to_index):  # collect results as each chunk finishes
@@ -539,15 +557,6 @@ def fetch_snotel(stations=None, elements=None, duration="DAILY", start_date = "1
                             end_date=end_date, include_coords=include_coords))
 
 
-if __name__ == "__main__": #main header gaurder  
-    
-    fetch_snotel(
-    stations=["301:CA:SNTL"],
-    elements=["WTEQ", "PREC", "SNWD", "TAVG", "TMIN", "TMAX"],
-    duration="HOURLY",
-    start_date="1980-01-01",
-    end_date="2025-01-01",
-)
    
     
   

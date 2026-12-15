@@ -2,8 +2,9 @@
 import pytest
 import pandas as pd
 import geopandas as gpd
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock,patch
 from snotelpy.fetch import get_stations, station_info
+
 
 
 # ---------------------------------------------------------------------------
@@ -27,7 +28,31 @@ MOCK_STATION_DATA = [
     },
 ]
 
+# ============================================================
+# server errors reponse 
+# ============================================================
 
+def _fake_500():
+    resp = MagicMock()
+    resp.status_code = 500
+    resp.text = ""
+    return resp
+
+
+@patch("snotelpy.fetch.requests.get")
+def test_station_info_raises_on_server_error(mock_get):
+    mock_get.return_value = _fake_500()
+    with pytest.raises(ValueError, match="status code 500"):
+        station_info("663:CO:SNTL")
+
+
+@patch("snotelpy.fetch.requests.get")
+def test_get_stations_raises_on_server_error(mock_get):
+    mock_get.return_value = _fake_500()
+    with pytest.raises(ValueError, match="status code 500"):
+        get_stations(station_triplets=["663:CO:SNTL"])
+        
+        
 # ============================================================
 # get_stations — return type
 # ============================================================
@@ -111,6 +136,7 @@ def test_get_stations_empty_response_raises_value_error(monkeypatch):
 # ============================================================
 # station_info
 # ============================================================
+
 
 def test_station_info_returns_list(monkeypatch):
     mock = MagicMock()
