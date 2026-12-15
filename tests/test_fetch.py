@@ -1,9 +1,33 @@
 import pytest
 import xarray as xr
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from snotelpy.fetch import _fetch_data, fetch_snotel
+from snotelpy.fetch import _fetch_data, fetch_snotel, _check_response, station_info, get_stations
 
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _fake_response(status_code=200, json_data=None, text=""):
+    """Build a stand-in for requests.Response."""
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = text
+    resp.json.return_value = json_data if json_data is not None else []
+    return resp
+
+
+STATION_JSON = [
+    {
+        "stationTriplet": "602:CO:SNTL",
+        "name": "Test Station",
+        "latitude": 40.0,
+        "longitude": -105.5,
+        "elevation": 10000,
+    }
+]
 
 # ============================================================
 # Dataset structure  (no network — uses sample_dataset fixture)
@@ -94,7 +118,31 @@ def test_empty_response_raises_value_error(monkeypatch):
             start_date="2026-03-25",
             end_date="2026-05-02",
         )
+        
+def test_check_response_passes_on_200():
+    _check_response(_fake_response(200))  # should not raise
 
+
+def test_check_response_raises_on_500_with_empty_body():
+    with pytest.raises(ValueError, match="status code 500"):
+        _check_response(_fake_response(500, text=""))
+
+
+@patch("snotelpy.fetch.requests.get")
+def test_station_info_raises_valueerror_not_jsondecodeerror(mock_get):
+    # Regression: a 500 with an empty body used to surface as JSONDecodeError.
+    mock_get.return_value = _fake_response(500, text="")
+    with pytest.raises(ValueError, match="status code 500"):
+        station_info("663:CO:SNTL")
+
+
+@patch("snotelpy.fetch.requests.get")
+def test_get_stations_checks_status_before_parsing_json(mock_get):
+    resp = _fake_response(500, text="")
+    mock_get.return_value = resp
+    with pytest.raises(ValueError, match="status code 500"):
+        get_stations(station_triplets=["663:CO:SNTL"])
+    resp.json.assert_not_called()
 
 # ============================================================
 # Input tolerance
@@ -167,3 +215,17 @@ def test_integration_fetch_has_correct_variable():
         end_date="2001-01-01",
     )
     assert "PREC" in ds.data_vars
+
+
+
+
+@pytest.mark.integration
+def test_integration_fetch_HUC_correctly():
+    ds = fetch_snotel(
+        huc = "101900",
+        elements=["PREC", "WTEQ"],
+        duration="DAILY",
+        start_date="2026-03-25",
+        end_date="2026-05-02",
+    )
+    assert isinstance(ds, xr.Dataset)
