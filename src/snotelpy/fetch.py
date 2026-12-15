@@ -1,331 +1,562 @@
+import os
+import sys
+import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
 import pandas as pd
-import pytest
+import json
+import yaml
+import matplotlib.pyplot as plt
 import xarray as xr
-from unittest.mock import MagicMock, patch
+import numpy as np
+import geopandas as gpd
+from shapely.geometry import Point
+from . import config
 
-from snotelpy.fetch import (
-    _check_response,
-    _fetch_data,
-    fetch_snotel,
-    get_stations,
-    station_info,
-)
+def _check_response(response):
+    """Raise a clear error if an AWDB API request failed."""
+    if response.status_code != 200:
+        raise ValueError(
+            f"AWDB API request failed with status code {response.status_code}: "
+            f"{response.text or '(empty response body)'}"
+        )
 
+def _parse_dates(values, duration):
+    
+    """
+    Private function to return datetime's based on duration and time values from api
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+    Parameters
+    ----------
+    values : list
+        description
+    duration : str
+        duration from fetch, stripped and upper
 
+    Returns
+    -------
+    pd.Datetimeindex
+        returns a datetime index from start to end date for duration
+    
+    """
+    
+    df = pd.DataFrame(values)
+    
+    if duration.strip().upper() in ["DAILY", "HOURLY"]:
+    
+        dates = pd.to_datetime(df['date'])
+        return pd.DatetimeIndex(dates, name="time")
+        
+        
+    elif duration.strip().upper() == "SEMIMONTHLY":
+       
+        dates = pd.to_datetime(df['collectionDate'])
+        return pd.DatetimeIndex(dates, name="time")
+    
+    elif duration.strip().upper() == "MONTHLY":
+        dates = pd.to_datetime({
+            'year': df['year'],
+            'month': df['month'],
+            'day': 1 
+            
+                        })
+        return pd.DatetimeIndex(dates, name="time")
+        
+    elif duration.strip().upper() == "CALENDAR_YEAR":
+        dates = pd.to_datetime({
+            'year': df['year'],
+            'month': 1, 
+            'day': 1 
+            
+                        })
+        return pd.DatetimeIndex(dates, name="time")
+    elif duration.strip().upper() == "WATER_YEAR":
+        dates = pd.to_datetime({
+            'year': df['year'],
+            'month': 10, #a water year starts in october
+            'day': 1 
+            
+                        })
+        return pd.DatetimeIndex(dates, name="time")
+  
+def _chunkgen(duration, stations=None, elements=None, start_date="", end_date=""):
+    '''
+    Private function that builds estimations for number of chunks and total data points
+    
+    Note
+    ----
+    Could use some editing later for effecincy, find another way to get all the staions requested
+    '''
+    if stations is None:
+        stations=[]
+    if elements is None:
+        elements=[]
+  
 
-def _fake_response(status_code=200, json_data=None, text=""):
-    """Build a stand-in for requests.Response."""
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.text = text
-    resp.json.return_value = json_data if json_data is not None else []
-    return resp
-
-
-STATION_JSON = [
-    {
-        "stationTriplet": "602:CO:SNTL",
-        "name": "Test Station",
-        "latitude": 40.0,
-        "longitude": -105.5,
-        "elevation": 10000,
+ 
+ 
+ #relates the API's frquencys to pandas frequencys
+    freq_map = {
+        'DAILY' : "D",
+        'HOURLY': "h",
+        'SEMIMONTHLY': "SMS",
+        'MONTHLY': "MS",
+        'CALENDAR_YEAR' : "YS",
+        'WATER_YEAR' : "YS-OCT"
     }
-]
+    #looks in the freqmap for the value that matches the duration for the pd date range
+    frequency = freq_map[duration.strip().upper()] 
+    #calculate estimated data points because we could have upto 1,855,152,000 differnt datapoints for all stations and all elements hourly
+    total_stations = get_stations(station_triplets=stations)
+    est_n_stations = len(total_stations)
+    est_n_variables = len(elements)
+    end_date_for_est = min(pd.Timestamp(end_date), pd.Timestamp.today())
+    date_frame_est = pd.date_range(start_date, end_date_for_est, freq= frequency)
+    est_n_time_steps = len(date_frame_est)  #estimates the amount of time steps 
+    estimated_points = est_n_stations * est_n_variables * est_n_time_steps 
+    
+    n_chunks = math.ceil(estimated_points / 500_000)
+    if estimated_points > 50_000:  # always parallelize across 8 chunks above the threshold; scale up if request exceeds 8*500k
+        n_chunks = max(8, n_chunks)
+    else:
+        n_chunks = 1  # tiny requests go in a single call to avoid HTTP overhead dominating
+
+    return n_chunks, estimated_points
+    
+def _fetch_data(stations=None, elements=None, duration="DAILY", start_date = "1991-01-01", end_date = "2100-01-01", include_coords = False): 
+    '''
+    Private function
+    Fetch data from the USDA AWDB REST API for one or more SNOTEL stations.
+    Bulk of the code used in the master function fetch_snotel
+
+    Parameters
+    ----------
+    stations : list
+        A list of station triplets in the format 'stationId:stateCode:networkCode'.
+        Any portion of the triplet can contain the '*' wildcard character.
+        Examples: ['602:CO:SNTL'], ['*:OR:SNTL', '*:WA:SNTL']
+    elements : list
+        A comma separated list of elements in the format elementCode:heightDepth:ordinal.
+        Any part of the element string can contain the '*' wildcard character.
+        HeightDepth and ordinal are optional, defaulting to null and 1 respectively.
+        Examples: ['PREC', 'WTEQ'], 'SMS:*', 'PREC::2'
+    duration : str, optional
+        The time duration of the data to retrieve, by default 'DAILY'.
+        Options:
+            - 'DAILY'
+            - 'HOURLY'
+            - 'SEMIMONTHLY'
+            - 'MONTHLY'
+            - 'CALENDAR_YEAR'
+            - 'WATER_YEAR'
+    start_date : str, optional
+        Begin date in 'YYYY-MM-DD' format, by default '1991-01-01'.
+        Relative dates accepted: 0 (current date) or -n where n corresponds to duration.
+    end_date : str, optional
+        End date in 'YYYY-MM-DD' format, by default '2100-01-01'.
+        Relative dates accepted: 0 (current date) or -n where n corresponds to duration.
+
+    Returns
+    -------
+    xr.Dataset
+        An xarray Dataset with dimensions (time, station) containing the requested
+        elements as data variables, with metadata attributes loaded from ELEMENTS.yaml.
+
+    Raises
+    ------
+    ValueError
+        If the API request fails or returns no data.
+    '''
+    if stations is None:
+        stations=[]
+    if elements is None:
+        elements=[]
 
 
-# ============================================================
-# Dataset structure  (no network — uses sample_dataset fixture)
-# ============================================================
-
-def test_returns_xarray_dataset(sample_dataset):
-    assert isinstance(sample_dataset, xr.Dataset)
+    url = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/data"# base URL
 
 
-def test_dataset_has_correct_shape(sample_dataset):
-    assert sample_dataset.sizes == {"time": 39, "station": 2}
+    station_string = ",".join(stations)
+    elements_string = ",".join(elements)
+    #all paramters striped of whitespace and all uppercased 
+    params = {
+        "stationTriplets": f"{station_string.strip().upper()}",
+        "elements": f"{elements_string.strip().upper()}",
+        "duration": f"{duration.strip().upper()}",
+        "beginDate": f"{start_date.strip()}",
+        "endDate": f"{end_date.strip()}",
+    }
+    
+    response = requests.get(url, params= params) #requests api from base url with the params restful api
+    
+    #throw error if didnt retrive propraly 
+    _check_response(response)
 
-
-def test_dataset_has_expected_variables(sample_dataset):
-    assert "PREC" in sample_dataset.data_vars
-    assert "WTEQ" in sample_dataset.data_vars
-
-
-def test_station_coordinate_matches_input(sample_dataset):
-    stations = list(sample_dataset.coords["station"].values)
-    assert "602:CO:SNTL" in stations
-    assert "936:CO:SNTL" in stations
-
-
-def test_time_coordinate_starts_on_requested_date(sample_dataset):
-    assert str(sample_dataset.coords["time"].values[0])[:10] == "2026-03-25"
-
-
-def test_dataset_has_source_attribute(sample_dataset):
-    assert sample_dataset.attrs["source"] == "USDA NRCS AWDB REST API"
-
-
-def test_dataset_duration_attribute_is_uppercased(sample_dataset):
-    assert sample_dataset.attrs["duration"] == "DAILY"
-
-
-# ============================================================
-# Value correctness  — known values from the mock payload
-# ============================================================
-
-def test_known_prec_value_lands_in_correct_grid_position(sample_dataset):
-    # 602:CO:SNTL PREC on 2026-03-25 is 10.7 in the mock data
-    val = sample_dataset["PREC"].sel(station="602:CO:SNTL", time="2026-03-25").item()
-    assert val == pytest.approx(10.7)
-
-
-def test_zero_value_is_not_treated_as_nan(sample_dataset):
-    # 936:CO:SNTL WTEQ on 2026-03-31 is 0.0 — must not become NaN
-    val = sample_dataset["WTEQ"].sel(station="936:CO:SNTL", time="2026-03-31").item()
-    assert val == pytest.approx(0.0)
-
-
-def test_second_station_prec_value_is_correct(sample_dataset):
-    # 936:CO:SNTL PREC on 2026-03-25 is 6.9 in the mock data
-    val = sample_dataset["PREC"].sel(station="936:CO:SNTL", time="2026-03-25").item()
-    assert val == pytest.approx(6.9)
-
-
-# ============================================================
-# Error handling
-# ============================================================
-
-def test_http_error_raises_value_error(monkeypatch):
-    mock = MagicMock()
-    mock.status_code = 404
-    mock.text = "Not Found"
-    monkeypatch.setattr("snotelpy.fetch.requests.get", MagicMock(return_value=mock))
-    with pytest.raises(ValueError, match="404"):
-        _fetch_data(
-            stations=["602:CO:SNTL"],
-            elements=["PREC"],
-            duration="DAILY",
-            start_date="2026-03-25",
-            end_date="2026-05-02",
+    
+    
+    # returns a list 
+    data = response.json()
+    if len(data) == 0:
+        raise ValueError(f"API request was Successfull but contained no data: {data}")
+    
+    
+    #build a stationlist
+    station_list = [station['stationTriplet'] for station in data]
+    
+   
+    
+     #relates the API's frquencys to pandas frequencys
+    freq_map = {
+        'DAILY' : "D",
+        'HOURLY': "h",
+        'SEMIMONTHLY': "SMS",
+        'MONTHLY': "MS",
+        'CALENDAR_YEAR' : "YS",
+        'WATER_YEAR' : "YS-OCT"
+    }
+    #looks in the freqmap for the value that matches the duration for the pd date range
+    frequency = freq_map[duration.strip().upper()] 
+    last_date_values = data[0]['data'][0]['values'][-1]#finds the last date of the values from station 1(should be the right end date for all stations, 
+    #i dont know what would happen if the sntl station is no longer active it may set the enddate to a date we dont want)
+    last_date = _parse_dates([last_date_values],duration=duration)[0]#converts to a format based on what we need
+    dates = pd.date_range(start_date,last_date,freq=frequency)# builds are date time index 
+    
+   
+    #building dat_vars loop
+    with open(config.ELEMENTS_YAML_PATH, 'r') as f:#open element metadata
+        var_metadata = yaml.load(f, Loader=yaml.SafeLoader)  
+         
+    data_vars = {}
+    variables  = [var['stationElement']['elementCode'] for var in data[0]['data']]
+ 
+    n_times    = len(dates)
+    n_stations = len(station_list)
+    
+    #structure dictionary -> list -> dictionary -> list -> dictionaries.
+    for element_code in variables: #loops through elementcodes ex: [PREC, WTEQ]
+        # grid = np.zeros((n_times, n_stations))  # full grid upfront
+        grid = np.full((n_times, n_stations), np.nan) # builds grid n_times, n_stations 
+        # print(grid.shape) #402, 1 full of nan
+        for i, station in enumerate(data): #access the data 
+            for var in station['data']: #acesss 'data' witch is a List--> dictionary(stationelements) --> list('values')(all values are store)-->dict(each time)(each value)
+                if var['stationElement']['elementCode'] == element_code:
+                    df = pd.DataFrame(var['values'])   #creates a dataframe(table like, contains your time(ex for month __> month | year | value))
+    
+                      # build dates for THIS variable's values
+                    var_dates = _parse_dates(var['values'], duration) #builds your date for the varibles values(needs to be insde the loop for each sation seperate dates)
+                # match each value to its position in master dates
+                for j, d in enumerate(var_dates): # if d is in dates 
+                    if d in dates: # if d in the varibles(prec, wteq, ect...)dates matches with the dates values in the stations first element, then:
+                        row_idx = dates.get_loc(d) #get the location(index of that date in dates 
+                        grid[row_idx, i] = df['value'].values[j]   #match idex of grid w/ [row_idx = value for that date, station(1,2,3 ect)]
+                    #possibilty to break if prec and wteq or other elements have differnt readings(but im not sure)
+                   
+    
+        data_vars[element_code] = (["time", "station"], grid) #build the dictionary array coresponding to the data  
+    
+    #build the data set
+    ds = xr.Dataset(
+        data_vars = data_vars,
+        coords={
+            "time": dates,
+            "station": station_list
+        },
+        attrs={
+        'source': 'USDA NRCS AWDB REST API',
+        'network': 'SNOTEL',
+        'duration': duration
+        }
+    )
+    
+    #adding lat/lon, and elevation into the xarray, 
+    if include_coords:
+        df = get_stations(stations,elements=elements,returnType='pd')
+        df_aligned = df.set_index('stationTriplet').loc[station_list]
+        
+        ds = ds.assign_coords(
+        latitude=("station",df_aligned['latitude'] ),
+        longitude=("station",df_aligned['longitude'] ),
+        elevation=("station", df_aligned['elevation'] )
         )
+        ds.coords['elevation'].attrs['units'] = 'feet'
+        ds.coords['latitude'].attrs['units'] = 'latitude'
+        ds.coords['longitude'].attrs['units'] = 'longitude'
+
+    for var_name in ds.data_vars: #stores metadate from ELEMENTS.yaml
+        if var_name in var_metadata:
+            ds[var_name].attrs = var_metadata[var_name]
+    
+    return ds
+             
+def station_info(station_triplet="",): 
+    '''
+    Get station metadata from USDA AWDB REST API for one SNOTEL stations. 
+    
+    Parameters
+    ----------
+    station_triplet : str
+        A string of a station triplet in the format 'stationId:stateCode:networkCode'
+        Any portion of the triplet can contain the '*' wildcard character.
+        Examples: '602:CO:SNTL'
 
 
-def test_empty_response_raises_value_error(monkeypatch):
-    mock = MagicMock()
-    mock.status_code = 200
-    mock.json.return_value = []
-    monkeypatch.setattr("snotelpy.fetch.requests.get", MagicMock(return_value=mock))
-    with pytest.raises(ValueError):
-        _fetch_data(
-            stations=["602:CO:SNTL"],
-            elements=["PREC"],
-            duration="DAILY",
-            start_date="2026-03-25",
-            end_date="2026-05-02",
+    Returns
+    -------
+    list
+        A nested list that has info for request station. 
+    
+    
+    
+    '''
+    
+    URL = 'https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/stations'
+    
+    params = {
+    "stationTriplets": f"{station_triplet.strip().upper()}",
+    }
+    request = requests.get(URL,params=params )
+    
+    _check_response(request)
+    return request.json()
+
+def get_stations(station_triplets = None, elements = None, huc = None, county_name ="", station_name = "",returnStationElements = "false",returnType = 'pd'):
+    """
+    Retrieve SNOTEL station metadata from the USDA AWDB REST API.
+
+    Parameters
+    ----------
+    station_triplets : List, optional
+        A comma separated list of station triplets in the format 
+        'stationId:stateCode:networkCode', by default '::SNTL' (all SNOTEL stations).
+        Any portion of the triplet can contain the '*' wildcard character.
+        Examples: '602:CO:SNTL', '*:CO:SNTL'
+    elements : list, optional
+        Filter stations by element code, by default '' (no filter), comma seperated list, can include wildcard *. 
+        Examples: ['PREC', 'WTEQ']
+    huc : str, optional
+        Filter stations by HUC watershed code. (no filter).
+    county_name : str, optional
+        Filter stations by county name, by default '' (no filter).
+        Example: 'Boulder'
+    station_name : str, optional
+        Filter stations by station name, by default '' (no filter).
+    returnStationElements : str, optional
+        Whether to return station elements, by default 'false'.
+    returnType : str, optional
+        The type of object to return, by default 'pd'.
+        Options:
+            - 'pd' : pandas DataFrame
+            - 'gpd' : geopandas GeoDataFrame with point geometry (EPSG:4326)
+
+    Returns
+    -------
+    pd.DataFrame or gpd.GeoDataFrame
+        Station metadata including name, triplet, elevation, latitude, and longitude.
+        Returns a GeoDataFrame with point geometry if returnType='gpd'.
+
+    Raises
+    ------
+    ValueError
+        If the API request fails.
+    """
+    if station_triplets is None:
+        station_triplets=["::SNTL"]
+    if elements is None:
+        elements=[]
+        
+    
+    
+    URL = 'https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/stations'
+    
+    
+    station_string = ",".join(station_triplets)
+    station_elements=",".join(elements)
+    params = {
+    "stationTriplets": f"{station_string.strip().upper()}",
+    "elements": f"{station_elements.strip().upper()}",
+    "countyNames": f"{county_name.strip().upper()}",
+    "stationNames": f"{station_name.strip().upper()}",
+    "returnStationElements": f"{returnStationElements}",
+    }
+    if huc is not None:
+            params["hucs"] = str(huc)
+        
+    
+    
+    
+    
+    request = requests.get(URL,params=params )
+    _check_response(request)
+    
+    data = request.json() 
+    if len(data) == 0:
+        raise ValueError(f"API request was successful but contained no data: {data}")
+    
+    df = pd.DataFrame(data)
+    
+    if returnType.strip().upper() == "GPD":
+        gdf = gpd.GeoDataFrame(df,
+            geometry= gpd.points_from_xy(df.longitude,df.latitude),
+            crs = "EPSG:4326" )
+
+        return gdf
+    else:
+        return df
+          
+def save_data(data, filename="snotel_data"):
+    '''
+    Saves data to NetCDF or CSV.
+
+    Parameters
+    ----------
+    data : xr.Dataset or gpd.GeoDataFrame or pd.DataFrame
+        xr.Dataset saves to NetCDF (.nc).
+        GeoDataFrame saves to GeoJSON (.geojson) preserving geometry.
+        DataFrame saves to CSV (.csv).
+    filename : str, optional
+        Output filename without extension. Default is "snotel_data".
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    TypeError
+        If data is not an xr.Dataset, pd.DataFrame, or gpd.GeoDataFrame.
+
+    Examples
+    --------
+    >>> ds = sp.fetch_snotel(...)
+    >>> sp.save_data(ds, filename="snotel_data")       # -> snotel_data.nc
+
+    >>> gdf = sp.get_stations(returnType="gpd")
+    >>> sp.save_data(gdf, filename="stations")         # -> stations.geojson
+
+    >>> df = sp.get_stations(returnType="pd")
+    >>> sp.save_data(df, filename="stations")          # -> stations.csv
+    '''
+    if isinstance(data, xr.Dataset):
+        data.to_netcdf(f"{filename}.nc", "w")
+    elif isinstance(data, gpd.GeoDataFrame):
+        data.to_file(f"{filename}.geojson", driver="GeoJSON")
+    elif isinstance(data, pd.DataFrame):
+        data.to_csv(f"{filename}.csv", index=False)
+    else:
+        raise TypeError(
+            f"Expected xr.Dataset, gpd.GeoDataFrame, or pd.DataFrame, "
+            f"got {type(data).__name__}"
         )
+   
+def fetch_snotel(stations=None, elements=None, huc = None, duration="DAILY", start_date = "1991-01-01", end_date = "2100-01-01", include_coords = False):
+    '''
+    Fetch data from the USDA AWDB REST API for one or more SNOTEL stations.
+    Automatically detects large requests exceeding the API's 500,000 data point 
+    limit and fetches data in chunks, then concatenates the results.
+
+    Parameters
+    ----------
+    stations : list
+        A list of station triplets in the format 'stationId:stateCode:networkCode'.
+        Any portion of the triplet can contain the '*' wildcard character.
+        Examples: ['602:CO:SNTL'], ['*:OR:SNTL', '*:WA:SNTL']
+    elements : list
+        A comma separated list of elements in the format elementCode:heightDepth:ordinal.
+        Any part of the element string can contain the '*' wildcard character.
+        HeightDepth and ordinal are optional, defaulting to null and 1 respectively.
+        Examples: ['PREC', 'WTEQ'], 'SMS:*', 'PREC::2'
+    huc : str, optional
+            Filter stations by HUC watershed code. Will take any standard watershed HUC code \
+            that has SNOTEL sites.
+    duration : str, optional
+        The time duration of the data to retrieve, by default 'DAILY'.
+        Options:
+            - 'DAILY'
+            - 'HOURLY'
+            - 'SEMIMONTHLY'
+            - 'MONTHLY'
+            - 'CALENDAR_YEAR'
+            - 'WATER_YEAR'
+    start_date : str, optional
+        Begin date in 'YYYY-MM-DD' format, by default '1991-01-01'.
+       
+    end_date : str, optional
+        End date in 'YYYY-MM-DD' format, by default '2100-01-01'.
+  
+    include_coords : bool, optional
+    If True, attach latitude, longitude, and elevation as coordinates 
+    on the station dimension, by default False.
+
+    Returns
+    -------
+    xr.Dataset
+        An xarray Dataset with dimensions (time, station) containing the requested
+        elements as data variables, with metadata attributes loaded from ELEMENTS.yaml.
+
+    Raises
+    ------
+    ValueError
+        If the API request fails or returns no data.
+    Notes
+    For large requests, data is automatically fetched in multiple chunks 
+    and concatenated. Stations with no data for a given chunk will contain NaN values.
+    ''' 
+    if stations is None:
+        stations=[]
+    if elements is None:
+        elements=[]
+    if huc is not None:
+        huc = str(huc)
+        df = get_stations(huc=huc)
+        stations = df['stationTriplet'].tolist()
+   
+
+    if not elements:
+        raise ValueError("elements must be a non-empty list, e.g. ['WTEQ', 'PREC']")
+    if not stations:
+        raise ValueError("Provide either stations or huc.")
 
 
-def test_check_response_passes_on_200():
-    _check_response(_fake_response(200))  # should not raise
+
+        
+
+    n_chunks, estimated_chunks = _chunkgen(duration=duration, stations=stations, elements=elements,
+                                           start_date=start_date,
+                                           end_date=end_date)  # chunk gen runs a extrra api pull could use optimization, maybe a
+    if estimated_chunks > 50_000:  # parallelize anything meaningfully sized; tiny requests fall through to single call
+        # print("DATA IS TO LARGE, CHUNKING REQUIRED...")
+        bounds = pd.date_range(start=start_date, end=min(pd.Timestamp(end_date), pd.Timestamp.today()),
+                               periods=n_chunks + 1)  # gets a date range from our starting date, to eaither today or the set endate for a good estimation
+        chunks = [None] * n_chunks  # preallocated list so chunks stay in time order regardless of completion order
+        max_workers = min(n_chunks, 8)  # cap concurrent requests to be polite to the API
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_index = {}
+            for i in range(n_chunks):  # builds a loop in range of the need chunks
+                chunk_start = bounds[i].strftime('%Y-%m-%d')  # start date bound  chunk i
+                chunk_end = bounds[i + 1].strftime('%Y-%m-%d')  # end date bound chunk i + 1
+                # print(f"Submitting chunk {i+1} of {n_chunks}: {chunk_start} --> {chunk_end}")
+                future = executor.submit(  # submit fetch data for each chunk to run in parallel
+                    _fetch_data,
+                    stations=stations,
+                    elements=elements,
+                    duration=duration,
+                    start_date=chunk_start,
+                    end_date=chunk_end,
+                    include_coords=include_coords,
+                )
+                future_to_index[future] = i
+            for future in as_completed(future_to_index):  # collect results as each chunk finishes
+                i = future_to_index[future]
+                chunks[i] = future.result()  # place into its original ordered slot
+        ds = xr.concat(chunks, dim='time', join='outer')
+        ds = ds.isel(time=~pd.DatetimeIndex(ds.time.values).duplicated())  # removees duplicated
+        return ds
+    else:
+        return (_fetch_data(stations=stations, elements=elements, duration=duration, start_date=start_date,
+                            end_date=end_date, include_coords=include_coords))
 
 
-def test_check_response_raises_on_500_with_empty_body():
-    with pytest.raises(ValueError, match="status code 500"):
-        _check_response(_fake_response(500, text=""))
-
-
-@patch("snotelpy.fetch.requests.get")
-def test_station_info_raises_valueerror_not_jsondecodeerror(mock_get):
-    # Regression: a 500 with an empty body used to surface as JSONDecodeError.
-    mock_get.return_value = _fake_response(500, text="")
-    with pytest.raises(ValueError, match="status code 500"):
-        station_info("663:CO:SNTL")
-
-
-@patch("snotelpy.fetch.requests.get")
-def test_get_stations_checks_status_before_parsing_json(mock_get):
-    resp = _fake_response(500, text="")
-    mock_get.return_value = resp
-    with pytest.raises(ValueError, match="status code 500"):
-        get_stations(station_triplets=["663:CO:SNTL"])
-    resp.json.assert_not_called()
-
-
-# ============================================================
-# get_stations — hucs parameter
-# ============================================================
-
-@patch("snotelpy.fetch.requests.get")
-def test_get_stations_omits_hucs_when_not_given(mock_get):
-    # Regression: the default huc was stringified to "[]" / "None" and the API
-    # rejected it ("hucs parameter contains invalid characters").
-    mock_get.return_value = _fake_response(200, STATION_JSON)
-    get_stations(station_triplets=["602:CO:SNTL"])
-    params = mock_get.call_args.kwargs["params"]
-    assert "hucs" not in params
-
-
-@patch("snotelpy.fetch.requests.get")
-def test_get_stations_sends_huc_as_string(mock_get):
-    mock_get.return_value = _fake_response(200, STATION_JSON)
-    get_stations(huc=101900)
-    params = mock_get.call_args.kwargs["params"]
-    assert params["hucs"] == "101900"
-
-
-# ============================================================
-# Input tolerance
-# ============================================================
-
-def test_lowercase_duration_accepted(monkeypatch, mock_api_response):
-    monkeypatch.setattr("snotelpy.fetch.requests.get", MagicMock(return_value=mock_api_response))
-    ds = _fetch_data(
-        stations=["602:CO:SNTL", "936:CO:SNTL"],
-        elements=["PREC", "WTEQ"],
-        duration="daily",
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-    )
-    assert isinstance(ds, xr.Dataset)
-
-
-def test_duration_with_leading_whitespace_accepted(monkeypatch, mock_api_response):
-    monkeypatch.setattr("snotelpy.fetch.requests.get", MagicMock(return_value=mock_api_response))
-    ds = _fetch_data(
-        stations=["602:CO:SNTL", "936:CO:SNTL"],
-        elements=["PREC", "WTEQ"],
-        duration=" DAILY ",
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-    )
-    assert isinstance(ds, xr.Dataset)
-
-
-# ============================================================
-# fetch_snotel — single-call path (small request)
-# ============================================================
-
-def test_fetch_snotel_small_request_returns_dataset(monkeypatch, mock_api_response):
-    monkeypatch.setattr("snotelpy.fetch.requests.get", MagicMock(return_value=mock_api_response))
-    monkeypatch.setattr("snotelpy.fetch._chunkgen", MagicMock(return_value=(1, 100)))
-    ds = fetch_snotel(
-        stations=["602:CO:SNTL", "936:CO:SNTL"],
-        elements=["PREC", "WTEQ"],
-        duration="DAILY",
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-    )
-    assert isinstance(ds, xr.Dataset)
-
-
-# ============================================================
-# fetch_snotel — huc routing and input validation
-# ============================================================
-
-@patch("snotelpy.fetch._fetch_data")
-@patch("snotelpy.fetch._chunkgen", return_value=(1, 10))
-@patch("snotelpy.fetch.get_stations")
-def test_fetch_snotel_stations_only_does_not_resolve_huc(
-    mock_get_stations, mock_chunkgen, mock_fetch_data
-):
-    # Regression: `huc = []` made `if huc is not None` always True, so every
-    # call replaced the user's stations with all SNOTEL stations.
-    fetch_snotel(
-        stations=["602:CO:SNTL"],
-        elements=["WTEQ"],
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-    )
-    mock_get_stations.assert_not_called()
-    assert mock_fetch_data.call_args.kwargs["stations"] == ["602:CO:SNTL"]
-
-
-@patch("snotelpy.fetch._fetch_data")
-@patch("snotelpy.fetch._chunkgen", return_value=(1, 10))
-@patch("snotelpy.fetch.get_stations")
-def test_fetch_snotel_huc_passes_resolved_triplets(
-    mock_get_stations, mock_chunkgen, mock_fetch_data
-):
-    mock_get_stations.return_value = pd.DataFrame(
-        {"stationTriplet": ["1:CO:SNTL", "2:CO:SNTL"]}
-    )
-    fetch_snotel(
-        huc="101900",
-        elements=["WTEQ"],
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-    )
-    assert str(mock_get_stations.call_args.kwargs["huc"]) == "101900"
-    assert mock_fetch_data.call_args.kwargs["stations"] == ["1:CO:SNTL", "2:CO:SNTL"]
-
-
-def test_fetch_snotel_empty_elements_raises():
-    with pytest.raises(ValueError, match="elements"):
-        fetch_snotel(stations=["602:CO:SNTL"], elements=[])
-
-
-def test_fetch_snotel_no_stations_or_huc_raises():
-    with pytest.raises(ValueError, match="stations or huc"):
-        fetch_snotel(elements=["WTEQ"])
-
-
-# ============================================================
-# Integration  (hits the real AWDB API — requires network)
-# ============================================================
-
-@pytest.mark.integration
-def test_integration_fetch_returns_dataset():
-    ds = _fetch_data(
-        stations=["602:CO:SNTL"],
-        elements=["PREC"],
-        duration="MONTHLY",
-        start_date="2000-01-01",
-        end_date="2001-01-01",
-    )
-    assert isinstance(ds, xr.Dataset)
-
-
-@pytest.mark.integration
-def test_integration_fetch_has_correct_variable():
-    ds = _fetch_data(
-        stations=["602:CO:SNTL"],
-        elements=["PREC"],
-        duration="MONTHLY",
-        start_date="2000-01-01",
-        end_date="2001-01-01",
-    )
-    assert "PREC" in ds.data_vars
-
-
-@pytest.mark.integration
-def test_integration_fetch_HUC_correctly():
-    ds = fetch_snotel(
-        huc="101900",
-        elements=["PREC", "WTEQ"],
-        duration="DAILY",
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-    )
-    assert isinstance(ds, xr.Dataset)
-    assert ds.sizes["station"] > 0
-    assert "PREC" in ds.data_vars
-    assert "WTEQ" in ds.data_vars
-    assert all(t.endswith(":SNTL") for t in ds.station.values)
-
-
-@pytest.mark.integration
-def test_integration_fetch_HUC_with_coords():
-    ds = fetch_snotel(
-        huc="101900",
-        elements=["WTEQ"],
-        duration="DAILY",
-        start_date="2026-03-25",
-        end_date="2026-05-02",
-        include_coords=True,
-    )
-    for coord in ("latitude", "longitude", "elevation"):
-        assert coord in ds.coords
-        assert ds[coord].sizes["station"] == ds.sizes["station"]
+   
+    
+  
